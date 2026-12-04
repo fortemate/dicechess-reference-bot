@@ -184,7 +184,10 @@ class ReferenceBotSuite extends munit.CatsEffectSuite:
       order: Ref[IO, List[String]],
       accountBody: Stream[IO, Byte],
       games: IO[BotGames],
-      gameBody: String => Stream[IO, Byte] = _ => Stream.never[IO]
+      gameBody: String => Stream[IO, Byte] = _ => Stream.never[IO],
+      moveStatus: IO[Status] = IO.pure(Status.NotFound),
+      challenges: List[Challenge] = Nil,
+      matchedSeekGame: Option[String] = None
   ): Client[IO] =
     val seedPath = """/bot/game/([^/]+)/seed""".r
     Client[IO] { req =>
@@ -194,6 +197,12 @@ class ReferenceBotSuite extends munit.CatsEffectSuite:
           Resource.eval(order.update(_ :+ AccountConnected)).as(Response[IO](body = accountBody))
         case (GET, p) if p.endsWith("/bot/games") =>
           Resource.eval(order.update(_ :+ BotGamesCalled) *> games).map(g => Response[IO](Status.Ok).withEntity(g))
+        case (GET, "/bot/challenges") =>
+          Resource.pure(Response[IO](Status.Ok).withEntity(BotChallenges(challenges)))
+        case (POST, "/bot/challenge/c1/accept") =>
+          Resource.eval(order.update(_ :+ "accept:c1")).as(Response[IO](Status.Created).withEntity(BotGame("g1")))
+        case (POST, "/bot/game/g1/move") =>
+          Resource.eval(order.update(_ :+ "move:g1") *> moveStatus).map(status => Response[IO](status))
         case (POST, seedPath(gameId)) =>
           Resource.eval(order.update(_ :+ s"seed:$gameId")).as(Response[IO](Status.Ok))
         case (GET, p) if p.contains("/bot/game/stream/") =>
@@ -207,7 +216,7 @@ class ReferenceBotSuite extends munit.CatsEffectSuite:
           val seekId = p.split("/").last
           Resource
             .eval(order.update(_ :+ s"get-seek:$seekId"))
-            .as(Response[IO](Status.Ok).withEntity(SeekState(matched = false, None, None)))
+            .as(Response[IO](Status.Ok).withEntity(SeekState(matchedSeekGame.isDefined, matchedSeekGame, None)))
         case _ =>
           Resource.pure(Response[IO](Status.NotFound))
     }
@@ -328,3 +337,106 @@ class ReferenceBotSuite extends munit.CatsEffectSuite:
       // Since IO.sleep(2.seconds) happens between ticks, 3000.millis allows at least 1 tick.
       // We don't wait 45 seconds for the second tick to avoid a slow test.
       assert(recorded.contains("post-seek"))
+
+  test("recovers a pending challenge and follows its game without a live event"):
+    val pending = Challenge("c1", Principal.Bot("opponent", "a"), Principal.Bot("self", "b"))
+    for
+      order   <- Ref.of[IO, List[String]](Nil)
+      started <- IO.deferred[Unit]
+      client = fakeClient(
+        order,
+        Stream.never[IO],
+        IO.pure(BotGames(Nil)),
+        _ => Stream.eval(started.complete(())).drain ++ Stream.never[IO],
+        challenges = List(pending)
+      )
+      _ <- Supervisor[IO].use: supervisor =>
+        ReferenceBot(testConfig, client, supervisor, NoOpStrategy).run.background.use: _ =>
+          started.get.timeout(5.seconds)
+      recorded <- order.get
+    yield assertEquals(recorded.filter(Set("accept:c1", SeedG1, GameStreamG1)), List("accept:c1", SeedG1, GameStreamG1))
+
+  test("a matched seek uses the same in-flight claim as the account stream"):
+    for
+      order    <- Ref.of[IO, List[String]](Nil)
+      held     <- Ref.of[IO, Map[String, String]](Map("seek1" -> "test-secret"))
+      inFlight <- Ref.of[IO, Set[String]](Set("g1"))
+      client = fakeClient(order, Stream.never[IO], IO.pure(BotGames(Nil)), matchedSeekGame = Some("g1"))
+      _ <- Supervisor[IO].use: supervisor =>
+        ReferenceBot(testConfig, client, supervisor, NoOpStrategy).refreshSeeks(held, inFlight) *> IO.sleep(200.millis)
+      recorded  <- order.get
+      remaining <- held.get
+    yield
+      assertEquals(recorded, List("get-seek:seek1"))
+      assertEquals(remaining, Map.empty[String, String])
+
+  private val pendingTurn = PublicGameState(12, "test dfen", Seat.White, true, GameStatus.Active, None, None)
+
+  private def snapshot(state: PublicGameState): Stream[IO, Byte] =
+    Stream
+      .emit((GameEvent.Snapshot(state.version, state): GameEvent).asJson.noSpaces + "\n")
+      .through(fs2.text.utf8.encode)
+
+  private def submissionsAfterReplay(firstStatus: IO[Status], after: PublicGameState, reconnect: Boolean): IO[Int] =
+    for
+      order       <- Ref.of[IO, List[String]](Nil)
+      streams     <- Ref.of[IO, Int](0)
+      submissions <- Ref.of[IO, Int](0)
+      replayed    <- IO.deferred[Unit]
+      replay = snapshot(after) ++ Stream.eval(replayed.complete(())).drain ++ Stream.never[IO]
+      body   = Stream
+        .eval(streams.getAndUpdate(_ + 1))
+        .flatMap: n =>
+          if n != 0 then replay
+          else if reconnect then snapshot(pendingTurn)
+          else snapshot(pendingTurn) ++ replay
+      response = submissions.getAndUpdate(_ + 1).flatMap(n => if n == 0 then firstStatus else IO.pure(Status.Ok))
+      client   = fakeClient(
+        order,
+        Stream.never[IO],
+        IO.pure(BotGames(List(BotActiveGame("g1", Seat.White)))),
+        _ => body,
+        response
+      )
+      strategy = new Strategy:
+        def chooseMoves(ctx: MoveContext): Option[List[String]] = Option.when(ctx.gameId == "g1")(List("e2e4"))
+      result <- Supervisor[IO].use: supervisor =>
+        ReferenceBot(testConfig, client, supervisor, strategy).run.background.use: _ =>
+          replayed.get.timeout(5.seconds) *> submissions.get
+    yield result
+
+  test("retries a failed submission only when the reconnected snapshot still shows the pending turn"):
+    val failed = IO.raiseError[Status](new java.io.IOException(ConnectionReset))
+    for
+      same     <- submissionsAfterReplay(failed, pendingTurn, reconnect = true)
+      advanced <- submissionsAfterReplay(failed, pendingTurn.copy(version = 13, dicePending = false), reconnect = true)
+    yield
+      assertEquals(same, 2)
+      assertEquals(advanced, 1)
+
+  test("a temporary HTTP failure reconnects and retries a still-pending move"):
+    submissionsAfterReplay(IO.pure(Status.ServiceUnavailable), pendingTurn, reconnect = true).map(assertEquals(_, 2))
+
+  test("a queued or definitively refused submission is not sent again on duplicate events"):
+    for
+      queued  <- submissionsAfterReplay(IO.pure(Status.Accepted), pendingTurn, reconnect = false)
+      refused <- submissionsAfterReplay(IO.pure(Status.Conflict), pendingTurn, reconnect = false)
+    yield
+      assertEquals(queued, 1)
+      assertEquals(refused, 1)
+
+  test("playGame does not reconnect after an ended snapshot"):
+    val ended =
+      pendingTurn.copy(dicePending = false, status = GameStatus.Ended(GameOver(GameResult.Draw, Termination.Draw)))
+    for
+      order <- Ref.of[IO, List[String]](Nil)
+      client = fakeClient(
+        order,
+        Stream.never[IO],
+        IO.pure(BotGames(List(BotActiveGame("g1", Seat.White)))),
+        _ => snapshot(ended)
+      )
+      _ <- Supervisor[IO].use: supervisor =>
+        ReferenceBot(testConfig, client, supervisor, NoOpStrategy).run.background.use(_ => IO.sleep(1500.millis))
+      recorded <- order.get
+    yield assertEquals(recorded.count(_ == GameStreamG1), 1)
