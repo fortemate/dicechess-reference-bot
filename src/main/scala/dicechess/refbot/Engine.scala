@@ -27,7 +27,7 @@ object Engine:
 
   /** A search algorithm by name (e.g. "greedy", "monte-carlo"), or a clear failure. */
   def algorithm(name: String, bookPath: Option[String] = None): SearchAlgorithm =
-    val base = BotRegistry.getAlgorithm(name).getOrElse(sys.error(s"unknown algorithm: $name"))
+    val base = BotRegistry.builtIns.getAlgorithm(name).getOrElse(sys.error(s"unknown algorithm: $name"))
     bookPath match
       case Some(path) =>
         import dicechess.engine.search.{OpeningBookBot, OpeningBookParser}
