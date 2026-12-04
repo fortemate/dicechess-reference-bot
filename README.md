@@ -80,6 +80,18 @@ Scala 3 · cats-effect · fs2 · http4s-ember-client · Circe · the dice-chess 
 
 ## License
 
-[MIT](./LICENSE) — fork it, modify it, keep your bot private. This repository is a template, and its code carries no copyleft obligations.
+The original reference-bot source is available under [MIT](./LICENSE). The published container combines it with the
+[Dice Chess engine and rules](https://github.com/fortemate/dicechess-engine), so the combined bot in the image is
+distributed under AGPL-3.0-only. The image includes the license notices, the reference bot's corresponding source and
+build files, and a link to the matching engine and rules source release. To retrieve them, use the image tag or digest:
 
-One honest caveat: the bot as shipped links the AGPL-3.0 [dice-chess engine](https://github.com/fortemate/dicechess-engine) for move selection, so if you distribute a bot that still links the engine, the AGPL applies to that combination. To stay fully permissive, replace the engine with your own move logic — the server sends the complete legal-move tree over the wire (`legalMoves` in the game state, or `GET /games/{id}/moves`), so the engine is not required for rule-correct play.
+```bash
+container=$(docker create ghcr.io/fortemate/dicechess-reference-bot:latest)
+docker cp "$container:/app/distribution" ./distribution
+docker rm "$container"
+```
+
+For an engine-free MIT bot on the streaming API, remove the engine dependency and supply a strategy that reads the legal
+turn tree from `GET /games/{id}/moves`. Match the response's version and DFEN to the pending roll before choosing a
+root-to-leaf path. For a webhook bot, see the MIT [Scala starter](https://github.com/fortemate/dicechess-bot-scala),
+which uses [dicechess-bot-runtime](https://github.com/fortemate/dicechess-bot-runtime).
