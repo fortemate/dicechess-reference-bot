@@ -67,6 +67,7 @@ object Protocol:
     case GameStart(gameId: String)
 
   final case class Challenge(id: String, challenger: Principal, target: Principal)
+  final case class BotChallenges(in: List[Challenge])
   final case class BotGame(gameId: String)
 
   /** One entry of `GET /bot/games`. The server sends more (`activeSeat`, `dicePending`, `timeControl`, `clocks`,
@@ -116,6 +117,7 @@ object Protocol:
   given Codec[GameEvent]       = deriveCodec
   given Codec[BotEvent]        = deriveCodec
   given Codec[Challenge]       = deriveCodec
+  given Codec[BotChallenges]   = deriveCodec
   given Codec[BotGame]         = deriveCodec
   given Codec[BotActiveGame]   = deriveCodec
   given Codec[BotGames]        = deriveCodec

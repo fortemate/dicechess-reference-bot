@@ -44,9 +44,14 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
   /** Standing-seek refresh cadence — comfortably under the server's ~2-minute bot-seek TTL. */
   private val SeekPollInterval: FiniteDuration = 45.seconds
 
-  // Unary calls (challenge / accept / move) fast-fail on a short timeout; the base `client` stays untimed
+  // Unary calls fast-fail on a short timeout; the base `client` stays untimed
   // (Main sets withTimeout(Inf)) for the long-lived ndjson streams.
-  private def fireUnary(request: Request[IO]): IO[Unit] = client.status(request).timeout(10.seconds).void
+  private def unaryStatus(request: Request[IO]): IO[Status] = client.status(request).timeout(10.seconds)
+
+  private def fireUnary(request: Request[IO]): IO[Unit] =
+    unaryStatus(request).flatMap: status =>
+      if status.isSuccess then IO.unit
+      else IO.raiseError(UnexpectedStatus(status, request.method, request.uri))
 
   /** React to account events forever, with game resumption, the optional opening challenge, and the standing-seek
     * keeper running in the background once the account stream is up (so we don't miss our own gameStart).
@@ -65,10 +70,10 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
             val runStream = ReferenceBot.keepAlive("account stream"):
               accountEventsConnection.use: response =>
                 streamUp.complete(()).attempt *>
-                  resumeGames(inFlight).background.surround:
+                  (resumeGames(inFlight), resumeChallenges(inFlight)).parTupled.void.background.surround:
                     ndjsonBody[BotEvent](response).evalMap(handle(_, inFlight)).compile.drain.as(true)
 
-            ((streamUp.get *> openingChallenge).background, (streamUp.get *> seekKeeper).background).tupled
+            ((streamUp.get *> openingChallenge).background, (streamUp.get *> seekKeeper(inFlight)).background).tupled
               .surround(runStream)
 
   private def accountEventsConnection: Resource[IO, Response[IO]] =
@@ -100,9 +105,18 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
       // Brief delay so the account stream is subscribed before we challenge and the game starts.
       IO.sleep(2.seconds) *> IO.println(s"[refbot] challenging $team|$name") *>
         fireUnary(POST(ChallengeTarget(team, name), config.baseUri / "bot" / "challenge").putHeaders(auth))
+          .handleErrorWith(error => IO.println(s"[refbot] opening challenge failed: ${describe(error)}"))
+
+  private def resumeChallenges(inFlight: Ref[IO, Set[String]]): IO[Unit] =
+    val lookup = fetch[BotChallenges](Request[IO](GET, config.baseUri / "bot" / "challenges").putHeaders(auth))
+    ReferenceBot
+      .withRetries(maxRetries = 3, initialDelay = 1.second)(lookup)
+      .flatMap:
+        case Right(listing) => listing.in.traverse_(challenge => accept(challenge.id, inFlight))
+        case Left(error)    => IO.println(s"[refbot] pending challenges lookup failed: ${describe(error)}")
 
   private def handle(event: BotEvent, inFlight: Ref[IO, Set[String]]): IO[Unit] = event match
-    case BotEvent.ChallengeReceived(id, _) => IO.println(s"[refbot] accepting challenge $id") *> accept(id)
+    case BotEvent.ChallengeReceived(id, _) => accept(id, inFlight)
     case BotEvent.GameStart(gameId)        =>
       IO.println(s"[refbot] game $gameId started") *> superviseGame(gameId, inFlight)
     case BotEvent.ChallengeDeclined(id) => IO.println(s"[refbot] challenge $id declined")
@@ -118,8 +132,11 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
         if !started then IO.unit
         else supervisor.supervise(playGame(gameId).guarantee(inFlight.update(_ - gameId))).void
 
-  private def accept(id: String): IO[Unit] =
-    fireUnary(Request[IO](POST, config.baseUri / "bot" / "challenge" / id / "accept").putHeaders(auth))
+  private def accept(id: String, inFlight: Ref[IO, Set[String]]): IO[Unit] =
+    IO.println(s"[refbot] accepting challenge $id") *>
+      fetch[BotGame](Request[IO](POST, config.baseUri / "bot" / "challenge" / id / "accept").putHeaders(auth)).flatMap:
+        case Right(game) => superviseGame(game.gameId, inFlight)
+        case Left(error) => IO.println(s"[refbot] challenge $id accept failed: ${describe(error)}")
 
   // ── standing lobby seeks (#14) ──────────────────────────────────────────────
 
@@ -129,11 +146,11 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
     * stream; this poll IS the discovery. Everything is best-effort: a server without the seek endpoints (404) or at the
     * cap (429) just logs and retries next tick, so deploy order doesn't matter.
     */
-  private def seekKeeper: IO[Unit] =
+  private def seekKeeper(inFlight: Ref[IO, Set[String]]): IO[Unit] =
     if config.openSeeks <= 0 then IO.unit
     else
       Ref.of[IO, Map[String, String]](Map.empty).flatMap { held =>
-        val tick = (refreshSeeks(held) *> topUpSeeks(held))
+        val tick = (refreshSeeks(held, inFlight) *> topUpSeeks(held))
           .handleErrorWith(e => IO.println(s"[refbot] seek keeper tick failed (retrying): $e"))
         // Brief delay so the first tick lands after the account stream is up, then keep the pool topped forever.
         IO.sleep(2.seconds) *> (tick *> IO.sleep(SeekPollInterval)).foreverM
@@ -144,7 +161,7 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
     * A transient failure (timeout, 5xx, network blip) keeps the seek held: dropping it would leak the secret while the
     * seek stays alive server-side, and the replacement would double-post into the per-bot cap.
     */
-  private def refreshSeeks(held: Ref[IO, Map[String, String]]): IO[Unit] =
+  private[refbot] def refreshSeeks(held: Ref[IO, Map[String, String]], inFlight: Ref[IO, Set[String]]): IO[Unit] =
     held.get.flatMap(_.toList.traverse_ { (seekId, secret) =>
       val uri = (config.baseUri / "lobby" / "seeks" / seekId).withQueryParam("secret", secret)
       fetch[SeekState](Request[IO](GET, uri).putHeaders(auth)).flatMap {
@@ -152,7 +169,7 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
           held.update(_ - seekId) *>
             state.gameId.traverse_ : gameId =>
               IO.println(s"[refbot] seek $seekId matched -> game $gameId") *>
-                supervisor.supervise(playGame(gameId)).void
+                superviseGame(gameId, inFlight)
         case Right(_)                                      => IO.unit // still open; the poll refreshed its TTL
         case Left(UnexpectedStatus(Status.NotFound, _, _)) =>
           IO.println(s"[refbot] seek $seekId is gone — will repost") *> held.update(_ - seekId)
@@ -201,14 +218,10 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
           ReferenceBot.keepAlive(s"game $gameId stream"):
             ndjson[GameEvent](Request[IO](GET, config.baseUri / "bot" / "game" / "stream" / gameId).putHeaders(auth))
               .evalTap(event => onGameEvent(gameId, mem, event))
-              .takeThrough:
-                case _: GameEvent.GameEnded => false
-                case _                      => true
+              .takeThrough(event => !ReferenceBot.isTerminal(event))
               .compile
               .last
-              .map:
-                case Some(_: GameEvent.GameEnded) => false // terminal, don't reconnect
-                case _                            => true
+              .map(_.forall(event => !ReferenceBot.isTerminal(event)))
 
   /** Which seat this bot holds in `gameId`. The game stream never says — every event reports the seat it is *about* —
     * so ask `GET /bot/games`, the one endpoint that answers from the caller's perspective.
@@ -247,7 +260,7 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
       mem.get.flatMap: m =>
         if !ReferenceBot.shouldSearch(m.ownSeat, seat) then IO.unit
         else maybeMove(gameId, mem, v, dfen, turnClock(seat, clocks, m.timeControl))
-    case GameEvent.Snapshot(v, ps) =>
+    case GameEvent.Snapshot(v, ps) if ps.status == GameStatus.Active =>
       // The time control rides only on the Snapshot; remember it so later DiceRolled turns can carry the increment.
       mem
         .updateAndGet(_.copy(timeControl = ps.timeControl))
@@ -276,21 +289,25 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
       dfen: String,
       clock: Option[TurnClock]
   ): IO[Unit] =
-    mem
-      .modify(m => if version > m.handled then (m.copy(handled = version), true) else (m, false))
-      .flatMap: fresh =>
-        if !fresh then IO.unit
+    // One game fiber processes events in order. A failed submission leaves this version eligible if
+    // the next connection's authoritative snapshot still shows it as the pending turn.
+    mem.get
+      .flatMap: current =>
+        if version <= current.handled then IO.unit
         else
           // Run the (CPU-bound, synchronous) strategy on the blocking pool so a slow search never starves the compute
           // pool — that would stall the keep-alive on the long-lived ndjson streams and drop the connection.
           IO.blocking(strategy.chooseMoves(MoveContext(gameId, dfen, clock)))
-            .flatMap:
-              case None        => IO.unit // forced pass: the server advances on its own
-              case Some(moves) => submitMove(gameId, moves)
+            .flatMap(_.traverse_(submitMove(gameId, _))) *>
+            mem.update(_.copy(handled = version))
 
   private def submitMove(gameId: String, moves: List[String]): IO[Unit] =
+    val request = POST(BotMove(moves), config.baseUri / "bot" / "game" / gameId / "move").putHeaders(auth)
     IO.println(s"[refbot] game $gameId submitting $moves") *>
-      fireUnary(POST(BotMove(moves), config.baseUri / "bot" / "game" / gameId / "move").putHeaders(auth))
+      unaryStatus(request).flatMap:
+        case Status.Ok | Status.Accepted => IO.unit
+        case Status.Conflict             => IO.println(s"[refbot] game $gameId move refused (409)")
+        case status                      => IO.raiseError(UnexpectedStatus(status, request.method, request.uri))
 
   /** Decode an ndjson response body line-by-line; undecodable lines (e.g. keep-alives) are dropped. */
   private def ndjson[A: Decoder](request: Request[IO]): Stream[IO, A] =
@@ -309,6 +326,11 @@ final class ReferenceBot(config: Config, client: Client[IO], supervisor: Supervi
       .collect { case Right(value) => value }
 
 object ReferenceBot:
+
+  private def isTerminal(event: GameEvent): Boolean = event match
+    case _: GameEvent.GameEnded       => true
+    case GameEvent.Snapshot(_, state) => state.status != GameStatus.Active
+    case _                            => false
 
   /** Initial and maximum pauses between reconnect attempts. The cap is deliberately shared by account and game streams:
     * an API outage must not turn a fleet into a request storm.
