@@ -26,7 +26,7 @@ val CatsEffectVersion      = "3.7.1"
 val Fs2Version             = "3.16.0"
 val Http4sVersion          = "0.23.30"
 val CirceVersion           = "0.14.10"
-val LogbackVersion         = "1.6.8"
+val LogbackVersion         = "1.6.10"
 val MunitVersion           = "1.3.6"
 val MunitCatsEffectVersion = "2.2.1"
 
