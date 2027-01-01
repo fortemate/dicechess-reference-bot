@@ -22,7 +22,7 @@ credentials ++= (for {
 } yield Credentials("GitHub Package Registry", "maven.pkg.github.com", user, token)).toSeq
 
 val DiceChessEngineVersion = "0.19.3"
-val CatsEffectVersion      = "3.7.1"
+val CatsEffectVersion      = "3.7.2"
 val Fs2Version             = "3.16.0"
 val Http4sVersion          = "0.23.30"
 val CirceVersion           = "0.14.10"
